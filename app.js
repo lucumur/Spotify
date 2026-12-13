@@ -24,6 +24,8 @@ const state = {
   query: '',
   selectedId: null,
   playlistExpanded: false,
+  activePlaylistId: null,
+  hubs: [],
   transform: { x: 0, y: 0, scale: 1 },
   panning: null
 };
@@ -67,8 +69,9 @@ async function init() {
   try {
     const response = await fetch('songs.json');
     if (!response.ok) throw new Error(`No se pudieron cargar los datos (${response.status})`);
-    state.data = await response.json();
-    els.playlistName.textContent = state.data.playlist.name;
+    state.data = normalizeData(await response.json());
+    state.activePlaylistId = state.data.playlists[state.data.playlists.length - 1].spotifyId;
+    els.playlistName.textContent = activePlaylist().name;
     layoutSongs();
     bindControls();
     renderFilters();
@@ -82,8 +85,32 @@ async function init() {
   }
 }
 
+// Admite el formato original (una sola `playlist`) y el de varias ediciones (`playlists`).
+function normalizeData(data) {
+  if (!data.playlists) {
+    data.playlists = [data.playlist];
+    data.songs.forEach(song => {
+      song.playlistMemberships = song.playlistMemberships.map(membership => ({
+        ...membership,
+        position: song.playlistPosition,
+        chartRank: song.chartRank,
+        rankCategories: song.rankCategories
+      }));
+    });
+  }
+  return data;
+}
+
+const activePlaylist = () => state.data.playlists.find(playlist => playlist.spotifyId === state.activePlaylistId);
+const membershipIn = (song, playlistId) => song.playlistMemberships.find(membership => membership.spotifyId === playlistId);
+const songsIn = playlistId => state.data.songs.filter(song => membershipIn(song, playlistId));
+const shortPlaylistName = playlist => {
+  const [month, day] = playlist.name.split(' ');
+  return `${month.slice(0, 3).toUpperCase()} ${day || ''}`.trim();
+};
+
 function bindControls() {
-  els.playlistFocus.addEventListener('click', selectPlaylist);
+  els.playlistFocus.addEventListener('click', () => selectPlaylist(state.activePlaylistId));
 
   document.querySelectorAll('.view-tab').forEach(button => {
     button.addEventListener('click', () => {
@@ -187,32 +214,77 @@ const PHYSICS_BANDS = [
   }
 ];
 
-function physicsFor(song) {
-  if (song.playlistPosition <= 3) return PHYSICS_BANDS[0];
-  if (song.playlistPosition <= 10) return PHYSICS_BANDS[1];
-  if (song.playlistPosition <= 25) return PHYSICS_BANDS[2];
-  if (song.playlistPosition <= 50) return PHYSICS_BANDS[3];
-  return song.fresh ? PHYSICS_BANDS[5] : PHYSICS_BANDS[4];
+function bandForPosition(position, song) {
+  if (position <= 3) return PHYSICS_BANDS[0];
+  if (position <= 10) return PHYSICS_BANDS[1];
+  if (position <= 25) return PHYSICS_BANDS[2];
+  if (position <= 50) return PHYSICS_BANDS[3];
+  return song.fresh === true ? PHYSICS_BANDS[5] : PHYSICS_BANDS[4];
 }
 
+// Física de la canción en su mejor puesto; `membership` la calcula para una playlist concreta.
+function physicsFor(song, membership = null) {
+  return bandForPosition(membership ? membership.position : song.playlistPosition, song);
+}
+
+const HUB_SPACING = 1080;
+
+// Cada edición es un nodo central. Las canciones exclusivas orbitan su lado exterior;
+// las compartidas quedan entre ambos nodos, desplazadas hacia donde su atracción es mayor.
 function layoutSongs() {
-  PHYSICS_BANDS.forEach((band, bandIndex) => {
-    const songs = state.data.songs.filter(song => physicsFor(song).key === band.key);
-    songs.forEach((song, index) => {
-      const angle = -Math.PI / 2 + (index / songs.length) * Math.PI * 2 + bandIndex * 0.11;
-      song.x = Math.cos(angle) * band.radius;
-      song.y = Math.sin(angle) * band.radius;
-      song.networkPhysics = {
-        playlistAttraction: band.attraction,
-        buoyancyBand: band.label,
-        targetRadius: band.radius
-      };
+  const playlists = state.data.playlists;
+  state.hubs = playlists.map((playlist, index) => ({
+    playlist,
+    x: (index - (playlists.length - 1) / 2) * HUB_SPACING,
+    y: 0
+  }));
+  const single = playlists.length === 1;
+  const anchors = new Map(state.data.songs.map(song => [song.id, []]));
+
+  state.hubs.forEach((hub, hubIndex) => {
+    const outward = hubIndex === 0 ? Math.PI : hubIndex === state.hubs.length - 1 ? 0 : -Math.PI / 2;
+    const members = songsIn(hub.playlist.spotifyId);
+    PHYSICS_BANDS.forEach((band, bandIndex) => {
+      const inBand = members.filter(song => physicsFor(song, membershipIn(song, hub.playlist.spotifyId)).key === band.key);
+      const groups = single
+        ? [[inBand, -Math.PI / 2, Math.PI * 2, false]]
+        : [
+          [inBand.filter(song => song.playlistMemberships.length === 1), outward - Math.PI * .72, Math.PI * 1.44, true],
+          [inBand.filter(song => song.playlistMemberships.length > 1), outward + Math.PI - Math.PI * .3, Math.PI * .6, true]
+        ];
+      groups.forEach(([songs, start, span, closed]) => {
+        songs.forEach((song, index) => {
+          const step = closed ? (index + .5) / songs.length : index / songs.length;
+          const angle = start + step * span + (single ? bandIndex * 0.11 : 0);
+          anchors.get(song.id).push({
+            x: hub.x + Math.cos(angle) * band.radius,
+            y: hub.y + Math.sin(angle) * band.radius,
+            weight: band.attraction
+          });
+        });
+      });
     });
+  });
+
+  state.data.songs.forEach(song => {
+    const points = anchors.get(song.id);
+    const total = points.reduce((sum, point) => sum + point.weight, 0);
+    song.x = points.reduce((sum, point) => sum + point.x * point.weight, 0) / total;
+    song.y = points.reduce((sum, point) => sum + point.y * point.weight, 0) / total;
+    const band = physicsFor(song);
+    song.networkPhysics = {
+      playlistAttraction: band.attraction,
+      buoyancyBand: band.label,
+      targetRadius: band.radius
+    };
   });
 }
 
 function filterOptions() {
-  if (state.view === 'account') return ['Todos', 'A.1', '10.1', '50.1', 'Fresh', 'En Likes'];
+  if (state.view === 'account') {
+    const shared = state.data.playlists.length > 1 ? ['Compartidas'] : [];
+    return ['Todos', 'A.1', '10.1', '50.1', 'Fresh', 'En Likes', ...shared];
+  }
   if (state.view === 'subjective') return ['Todos', 'Hermano', 'Primo', 'Hijo', 'Sin relación'];
   const genres = [...new Set(state.data.songs.map(song => song.genre).filter(Boolean))];
   const common = genres
@@ -266,14 +338,16 @@ function renderGraph() {
   els.attributes.replaceChildren();
   els.songs.replaceChildren();
 
-  PHYSICS_BANDS.forEach(band => {
-    els.rings.append(svgElement('circle', { class: `rank-ring physics-${band.key}`, cx: 0, cy: 0, r: band.radius }));
-    const text = svgElement('text', { class: 'rank-ring-label', x: 7, y: -band.radius + 13 });
-    text.textContent = `${band.label} · ATRACCIÓN ${band.attraction}`;
-    els.rings.append(text);
+  state.hubs.forEach(hub => {
+    PHYSICS_BANDS.forEach(band => {
+      els.rings.append(svgElement('circle', { class: `rank-ring physics-${band.key}`, cx: hub.x, cy: hub.y, r: band.radius }));
+      const text = svgElement('text', { class: 'rank-ring-label', x: hub.x + 7, y: hub.y - band.radius + 13 });
+      text.textContent = `${band.label} · ATRACCIÓN ${band.attraction}`;
+      els.rings.append(text);
+    });
   });
 
-  renderPlaylistNode();
+  state.hubs.forEach(renderPlaylistNode);
 
   state.data.songs.forEach(song => {
     const tier = tierFor(song);
@@ -287,6 +361,7 @@ function renderGraph() {
       'data-id': song.id,
       'data-attraction': physics.attraction
     });
+    if (song.playlistMemberships.length > 1) group.classList.add('shared');
     group.style.setProperty('--node-color', song.fresh ? COLORS.fresh : tier.color);
     const radius = 5 + Math.min(4, physics.attraction);
     group.append(
@@ -328,7 +403,8 @@ function matchesCurrentFilter(song) {
   if (state.view === 'account') {
     if (['A.1', '10.1', '50.1'].includes(state.filter)) return song.rankCategories.includes(state.filter);
     if (state.filter === 'Fresh') return song.fresh;
-    if (state.filter === 'En Likes') return song.savedToLikes;
+    if (state.filter === 'En Likes') return song.savedToLikes === true;
+    if (state.filter === 'Compartidas') return song.playlistMemberships.length > 1;
   }
 
   if (state.view === 'intrinsic') {
@@ -363,30 +439,35 @@ function updateVisibility() {
   }
 }
 
-function renderPlaylistNode() {
+function renderPlaylistNode(hub) {
+  const { playlist } = hub;
+  const total = songsIn(playlist.spotifyId).length;
+  const active = state.playlistExpanded && state.activePlaylistId === playlist.spotifyId;
   const group = svgElement('g', {
-    class: `playlist-node${state.playlistExpanded ? ' active' : ''}`,
+    class: `playlist-node${active ? ' active' : ''}`,
+    transform: `translate(${hub.x} ${hub.y})`,
     tabindex: '0',
     role: 'button',
-    'aria-label': `Playlist ${state.data.playlist.name}: mostrar enlaces a ${state.data.songs.length} canciones`
+    'data-playlist': playlist.spotifyId,
+    'aria-label': `Playlist ${playlist.name}: mostrar enlaces a ${total} canciones`
   });
   group.append(
     svgElement('circle', { class: 'playlist-pulse', r: 45 }),
     svgElement('circle', { class: 'playlist-core', r: 35 })
   );
   const label = svgElement('text', { class: 'playlist-title', y: -4 });
-  label.textContent = 'PLAYLIST';
+  label.textContent = state.hubs.length > 1 ? shortPlaylistName(playlist) : 'PLAYLIST';
   const count = svgElement('text', { class: 'playlist-count', y: 12 });
-  count.textContent = `${state.data.songs.length} CANCIONES`;
+  count.textContent = `${total} CANCIONES`;
   group.append(label, count);
   group.addEventListener('click', event => {
     event.stopPropagation();
-    selectPlaylist();
+    selectPlaylist(playlist.spotifyId);
   });
   group.addEventListener('keydown', event => {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
-      selectPlaylist();
+      selectPlaylist(playlist.spotifyId);
     }
   });
   els.playlistNode.append(group);
@@ -395,15 +476,18 @@ function renderPlaylistNode() {
 function renderPlaylistLinks(songs = state.data.songs.filter(matchesCurrentFilter)) {
   els.playlistLinks.replaceChildren();
   if (!state.playlistExpanded) return;
+  const hub = state.hubs.find(item => item.playlist.spotifyId === state.activePlaylistId);
   songs.forEach(song => {
+    const membership = membershipIn(song, state.activePlaylistId);
+    if (!membership) return;
     const line = svgElement('line', {
       class: 'playlist-link',
-      x1: 0,
-      y1: 0,
+      x1: hub.x,
+      y1: hub.y,
       x2: song.x,
       y2: song.y
     });
-    const physics = physicsFor(song);
+    const physics = physicsFor(song, membership);
     line.style.setProperty('--playlist-link-color', song.fresh ? COLORS.fresh : tierFor(song).color);
     line.style.setProperty('--playlist-link-weight', `${0.55 + physics.attraction * 0.7}px`);
     line.style.setProperty('--playlist-link-opacity', Math.min(.48, .14 + physics.attraction * .075));
@@ -412,9 +496,11 @@ function renderPlaylistLinks(songs = state.data.songs.filter(matchesCurrentFilte
   });
 }
 
-function selectPlaylist() {
+function selectPlaylist(playlistId = state.activePlaylistId) {
   state.selectedId = null;
   state.playlistExpanded = true;
+  state.activePlaylistId = playlistId;
+  els.playlistName.textContent = activePlaylist().name;
   state.data.songs.forEach(song => {
     song.element?.classList.remove('selected', 'dimmed');
   });
@@ -422,31 +508,44 @@ function selectPlaylist() {
   els.attributes.replaceChildren();
   els.instruction.hidden = true;
   els.playlistFocus.setAttribute('aria-pressed', 'true');
-  els.playlistNode.querySelector('.playlist-node')?.classList.add('active');
+  els.playlistNode.querySelectorAll('.playlist-node').forEach(node => {
+    node.classList.toggle('active', node.dataset.playlist === playlistId);
+  });
   renderPlaylistLinks();
   renderPlaylistDetails();
   resetView();
 }
 
 function renderPlaylistDetails() {
-  const songs = state.data.songs;
-  const top50 = songs.filter(song => song.rankCategories.includes('50.1')).length;
-  const fresh = songs.filter(song => song.fresh).length;
-  const liked = songs.filter(song => song.savedToLikes).length;
+  const playlist = activePlaylist();
+  const songs = songsIn(playlist.spotifyId);
+  const top50 = songs.filter(song => membershipIn(song, playlist.spotifyId).rankCategories.includes('50.1')).length;
+  const fresh = songs.filter(song => song.fresh === true).length;
+  const liked = songs.filter(song => song.savedToLikes === true).length;
+  const pendingLikes = songs.filter(song => song.savedToLikes == null).length;
+  const shared = songs.filter(song => song.playlistMemberships.length > 1).length;
+  const others = state.data.playlists.filter(item => item.spotifyId !== playlist.spotifyId).map(item => item.name);
+  const sharedNote = others.length
+    ? ` ${shared} también aparecen en ${others.join(' y ')}.`
+    : '';
+  const transcriptionNote = playlist.transcribedSongs && playlist.transcribedSongs < playlist.totalSongs
+    ? ` Transcritas ${playlist.transcribedSongs} de ${playlist.totalSongs}.`
+    : '';
+  const likesNote = pendingLikes ? ` Estado de Likes por confirmar en ${pendingLikes}.` : '';
   const physicsRows = PHYSICS_BANDS.map(band => `
     <li><span>${band.label}</span><strong>${band.attraction}</strong><small>radio ${band.radius}</small></li>`).join('');
   els.details.innerHTML = `
     <article class="playlist-details">
       <p class="eyebrow">PLAYLIST ACTIVA</p>
-      <h2>${state.data.playlist.name}</h2>
-      <p class="playlist-summary">Nodo central conectado directamente con las ${songs.length} canciones de esta edición.</p>
+      <h2>${playlist.name}</h2>
+      <p class="playlist-summary">Nodo central conectado directamente con las ${songs.length} canciones de esta edición.${sharedNote}${transcriptionNote}${likesNote}</p>
       <div class="playlist-stat-grid">
         <div><strong>${songs.length}</strong><span>Canciones</span></div>
         <div><strong>${top50}</strong><span>Top 50</span></div>
         <div><strong>${fresh}</strong><span>Fresh</span></div>
         <div><strong>${liked}</strong><span>En Likes</span></div>
       </div>
-      <a class="spotify-button" href="${state.data.playlist.spotifyUrl}" target="_blank" rel="noreferrer">Abrir playlist en Spotify</a>
+      <a class="spotify-button" href="${playlist.spotifyUrl}" target="_blank" rel="noreferrer">Abrir playlist en Spotify</a>
       <section class="detail-section playlist-network-note">
         <div class="section-title"><h3>Peso de arrastre y buoyancy</h3><span>FÍSICA</span></div>
         <ul class="physics-scale">${physicsRows}</ul>
@@ -459,7 +558,7 @@ function renderPlaylistDetails() {
 function selectSong(id) {
   state.playlistExpanded = false;
   els.playlistLinks.replaceChildren();
-  els.playlistNode.querySelector('.playlist-node')?.classList.remove('active');
+  els.playlistNode.querySelectorAll('.playlist-node').forEach(node => node.classList.remove('active'));
   els.playlistFocus.setAttribute('aria-pressed', 'false');
   state.selectedId = id;
   const song = state.data.songs.find(item => item.id === id);
@@ -489,13 +588,15 @@ function attributesFor(song) {
     return [
       {
         type: song.fresh ? 'FRESH' : 'LIKES',
-        value: song.fresh ? 'Aún no ingresada' : song.likedAt || 'Fecha pendiente',
+        value: song.fresh ? 'Aún no ingresada' : song.savedToLikes == null ? 'Por confirmar' : song.likedAt || 'Fecha pendiente',
         color: song.fresh ? COLORS.fresh : COLORS.saved,
         pending: !song.fresh && !song.likedAt
       },
       {
         type: 'PLAYLIST',
-        value: truncate(song.playlistMemberships[0].name, 30),
+        value: song.playlistMemberships.length > 1
+          ? `${song.playlistMemberships.length} playlists`
+          : truncate(song.playlistMemberships[0].name, 30),
         color: COLORS.playlist
       },
       {
@@ -566,9 +667,12 @@ function renderDetails(song) {
   fragment.querySelector('.song-album').textContent = song.album || 'Pendiente';
   fragment.querySelector('.liked-date').textContent = song.fresh
     ? 'Fresh — aún no ingresada'
-    : song.likedAt || 'Guardada — fecha pendiente';
-  fragment.querySelector('.playlist-membership').textContent =
-    `${song.playlistMemberships[0].name} · ${song.playlistMemberships[0].addedRelative}`;
+    : song.savedToLikes == null
+      ? 'Por confirmar'
+      : song.likedAt || 'Guardada — fecha pendiente';
+  fragment.querySelector('.playlist-membership').textContent = song.playlistMemberships
+    .map(membership => `${membership.name} · Nº ${membership.position}${membership.addedRelative ? ` · ${membership.addedRelative}` : ''}`)
+    .join(' / ');
   fragment.querySelector('.max-ranking').textContent = song.rankCategories.length
     ? `#${song.chartRank} · ${song.rankCategories.join(' · ')}`
     : 'Sin orden definido';
@@ -577,7 +681,12 @@ function renderDetails(song) {
   fragment.querySelector('.physics-buoyancy').textContent = `${physics.label} · radio ${physics.radius}`;
 
   const status = fragment.querySelector('.status-row');
-  status.append(makeChip(song.fresh ? 'Fresh' : 'En Likes', song.fresh ? COLORS.fresh : COLORS.saved));
+  status.append(song.savedToLikes == null && !song.fresh
+    ? makeChip('Likes por confirmar', COLORS.saved, true)
+    : makeChip(song.fresh ? 'Fresh' : 'En Likes', song.fresh ? COLORS.fresh : COLORS.saved));
+  if (song.playlistMemberships.length > 1) {
+    status.append(makeChip(`En ${song.playlistMemberships.length} playlists`, COLORS.playlist, true));
+  }
   status.append(makeChip(song.metadata.verified ? 'Metadata verificada' : 'Metadata pendiente', tier.color, true));
 
   const badges = fragment.querySelector('.rank-badges');
@@ -650,7 +759,10 @@ function focusOnSong(song) {
 function resetView(animate = true) {
   const width = els.network.clientWidth;
   const height = els.network.clientHeight;
-  const scale = Math.min(.96, Math.max(.56, (Math.min(width, height) - 60) / 1020));
+  const outer = PHYSICS_BANDS[PHYSICS_BANDS.length - 1].radius + 25;
+  const spanX = (state.hubs.length - 1) * HUB_SPACING + outer * 2;
+  const fit = Math.min((width - 60) / spanX, (height - 60) / (outer * 2));
+  const scale = Math.min(.96, Math.max(state.hubs.length > 1 ? .3 : .56, fit));
   state.transform = { x: width / 2, y: height / 2, scale };
   els.viewport.style.transition = animate ? 'transform 240ms ease' : 'none';
   applyTransform();
@@ -659,7 +771,7 @@ function resetView(animate = true) {
 
 function zoomBy(factor, centerX = els.network.clientWidth / 2, centerY = els.network.clientHeight / 2) {
   const oldScale = state.transform.scale;
-  const newScale = Math.max(.42, Math.min(2.4, oldScale * factor));
+  const newScale = Math.max(state.hubs.length > 1 ? .25 : .42, Math.min(2.4, oldScale * factor));
   state.transform.x = centerX - ((centerX - state.transform.x) / oldScale) * newScale;
   state.transform.y = centerY - ((centerY - state.transform.y) / oldScale) * newScale;
   state.transform.scale = newScale;
