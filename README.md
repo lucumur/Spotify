@@ -20,7 +20,7 @@ Archivo musical personal en forma de red interactiva. La primera colección impo
 
 ## Modelo de datos
 
-Los nodos viven en `songs.json`. `playlist-source.json` conserva la transcripción de las capturas y `scripts/enrich.mjs` permite completar metadatos desde Apple Search API.
+Los nodos viven en `songs.json`. `playlist-source.json` conserva la transcripción de las capturas de **Septiembre 15 2026 HITS** y `playlist-source-2026-12-12.json` la de **Diciembre 12 2026 HITS** ([Spotify](https://open.spotify.com/playlist/4WjHzd8Zi7qJusnZCdr2NQ), 112 canciones; transcritas 100 desde el reproductor embebido, con duración y marca de explícita; `album` y `saved` solo se completan cuando la canción ya estaba en la edición de septiembre, el resto queda en `null`) y `scripts/enrich.mjs` permite completar metadatos desde Apple Search API.
 
 Las fechas de incorporación a Likes permanecen en `null` cuando no existe evidencia: la fecha relativa mostrada por Spotify corresponde a la incorporación a la playlist, no necesariamente a Likes.
 
