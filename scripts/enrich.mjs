@@ -5,6 +5,10 @@ let existingByPosition = new Map();
 let existingGenreByPosition = new Map();
 try {
   const existing = JSON.parse(await readFile(new URL('../songs.json', import.meta.url), 'utf8'));
+  if (existing.playlists?.length > 1) {
+    console.error('songs.json ya combina varias playlists; enrich.mjs solo regenera septiembre y las borraría. Usa scripts/add-playlist.mjs.');
+    process.exit(1);
+  }
   existingByPosition = new Map(existing.songs
     .filter(song => song.metadata?.verified)
     .map(song => [song.playlistPosition, song]));
